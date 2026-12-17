@@ -7,7 +7,7 @@ import { createImageThumbnail } from "@/lib/image-thumbnail";
 
 export type UploadedImage = {
     url: string;
-    storageKey?: string;
+    storageKey: string;
     width: number;
     height: number;
     bytes: number;
@@ -25,7 +25,6 @@ let previewRevision = 0;
 let previewQueue: Promise<unknown> = Promise.resolve();
 const IMAGE_PREVIEW_VERSION = 1;
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
-const IMAGE_REMOTE_LOAD_TIMEOUT_MS = 10 * 60_000;
 const IMAGE_DECODE_TIMEOUT_MS = 10_000;
 const IMAGE_RESPONSE_ERROR = "ImageResponseError";
 const IMAGE_TIMEOUT_ERROR = "ImageTimeoutError";
@@ -41,10 +40,8 @@ export async function uploadImage(input: string | Blob, options?: ImageReadOptio
     try {
         blob = await fetchImageBlob(input, options);
     } catch (error) {
-        if (options?.signal?.aborted || isNamedError(error, IMAGE_RESPONSE_ERROR) || isNamedError(error, IMAGE_TIMEOUT_ERROR) || !/^https?:\/\//i.test(input)) throw error;
-        const meta = await loadImageMeta(input, options, IMAGE_REMOTE_LOAD_TIMEOUT_MS);
-        if (!meta) throw error;
-        return { url: input, width: meta.width, height: meta.height, bytes: 0, mimeType: "" };
+        if (options?.signal?.aborted || !/^https?:\/\//i.test(input)) throw error;
+        throw new Error(i18n.t("common.imageCacheFailed"));
     }
     return storeImage(blob, options);
 }
@@ -92,7 +89,7 @@ async function fetchImageBlob(url: string, options?: ImageReadOptions) {
     }
 }
 
-function loadImageMeta(url: string, options?: ImageReadOptions, timeoutMs = IMAGE_DECODE_TIMEOUT_MS) {
+function loadImageMeta(url: string, options?: ImageReadOptions) {
     return new Promise<{ width: number; height: number } | null>((resolve, reject) => {
         if (options?.signal?.aborted) return reject(abortReason(options.signal));
         const image = new Image();
@@ -114,7 +111,7 @@ function loadImageMeta(url: string, options?: ImageReadOptions, timeoutMs = IMAG
             image.onerror = null;
             reject(abortReason(options!.signal!));
         };
-        const timer = window.setTimeout(() => finish(null), timeoutMs);
+        const timer = window.setTimeout(() => finish(null), IMAGE_DECODE_TIMEOUT_MS);
         options?.signal?.addEventListener("abort", abort, { once: true });
         image.onload = () => finish(image.naturalWidth && image.naturalHeight ? { width: image.naturalWidth, height: image.naturalHeight } : null);
         image.onerror = () => finish(null);
@@ -126,10 +123,6 @@ function namedError(name: string) {
     const error = new Error(i18n.t("common.imageReadFailed"));
     error.name = name;
     return error;
-}
-
-function isNamedError(error: unknown, name: string) {
-    return error instanceof Error && error.name === name;
 }
 
 function abortReason(signal: AbortSignal) {

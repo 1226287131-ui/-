@@ -53,6 +53,14 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
             const images = await Promise.all(
                 (metadata.images || []).map(async (image) => {
                     if (!image.content) return image;
+                    if (!image.storageKey && isRemoteImageUrl(image.content)) {
+                        try {
+                            const stored = await uploadImage(image.content);
+                            return { ...image, content: stored.url, storageKey: stored.storageKey, naturalWidth: stored.width, naturalHeight: stored.height, bytes: stored.bytes, mimeType: stored.mimeType };
+                        } catch {
+                            return image;
+                        }
+                    }
                     void ensureImagePreview(image.storageKey);
                     return { ...image, content: await resolveImageUrl(image.storageKey, image.content) };
                 }),
@@ -61,10 +69,22 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
                 void ensureImagePreview(metadata.storageKey);
                 return { ...node, metadata: { ...metadata, content: await resolveImageUrl(metadata.storageKey, content), images } };
             }
-            if (!content.startsWith("data:image/")) return node;
-            return { ...node, metadata: { ...metadata, ...imageMetadata(await uploadImage(content)) } };
+            if (!isPersistableImageContent(content)) return node;
+            try {
+                return { ...node, metadata: { ...metadata, ...imageMetadata(await uploadImage(content)), images } };
+            } catch {
+                return { ...node, metadata: { ...metadata, images } };
+            }
         }),
     );
+}
+
+function isPersistableImageContent(content: string) {
+    return content.startsWith("data:image/") || isRemoteImageUrl(content);
+}
+
+function isRemoteImageUrl(content: string) {
+    return /^https?:\/\//i.test(content);
 }
 
 export async function hydrateAssistantImages(sessions: CanvasAssistantSession[]) {
