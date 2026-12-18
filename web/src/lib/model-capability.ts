@@ -1,4 +1,4 @@
-import { imageSizePresets, inferMediaRatio, mediaRatioOptions, mediaScaleOptions, parseAspectRatio, parsePixelSize, readMediaDimensions } from "@/lib/media-size";
+import { imageSizePresets, inferMediaRatio, inferMediaScale, mediaRatioOptions, mediaScaleOptions, parseAspectRatio, parsePixelSize, readMediaDimensions } from "@/lib/media-size";
 import { useModelCapabilityStore } from "@/stores/use-model-capability-store";
 
 export function getModelCapability(model: string) {
