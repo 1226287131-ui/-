@@ -4,6 +4,7 @@ import { App } from "antd";
 import { useTranslation } from "react-i18next";
 
 import { useConfigStore } from "@/stores/use-config-store";
+import { initializeModelCapabilities } from "@/services/api/model-capabilities";
 import { usePromptSourceScheduler } from "@/hooks/use-prompt-source-scheduler";
 
 export function ClientRootInit({ children }: { children: ReactNode }) {
@@ -14,6 +15,12 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
 
     usePromptSourceScheduler();
+
+    useEffect(() => {
+        // ClientRootInit mounts once for each website page load. The sync service
+        // reads cached capabilities first, then refreshes the latest document once.
+        void initializeModelCapabilities();
+    }, []);
 
     useEffect(() => {
         if (handledConfigParams.current) return;

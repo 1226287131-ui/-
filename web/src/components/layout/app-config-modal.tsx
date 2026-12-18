@@ -14,6 +14,8 @@ import { exportAppConfig, importAppConfig } from "@/services/config-file";
 import { syncAppDataToWebdav, type AppSyncDomainKey, type AppSyncProgressEvent } from "@/services/app-sync";
 import { testWebdavConnection, WEBDAV_MANIFEST_FILE_NAME } from "@/services/webdav-sync";
 import { audioFormatOptions, audioVoiceOptions, normalizeAudioSpeedValue } from "@/lib/audio-generation";
+import { refreshModelCapabilities } from "@/services/api/model-capabilities";
+import { useModelCapabilityStore } from "@/stores/use-model-capability-store";
 import { createModelChannel, modelOptionsFromChannels, normalizeModelOptionValue, selectableModelsByCapability, useConfigStore, type AiConfig, type ApiCallFormat, type ConfigTabKey, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 
 type ModelGroup = {
@@ -57,6 +59,10 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
     const [syncingWebdav, setSyncingWebdav] = useState(false);
     const [webdavSyncStatus, setWebdavSyncStatus] = useState("");
     const [webdavDomainProgress, setWebdavDomainProgress] = useState(createWebdavDomainProgress);
+    const modelCapabilities = useModelCapabilityStore((state) => state.models);
+    const modelCapabilitiesSyncedAt = useModelCapabilityStore((state) => state.syncedAt);
+    const refreshingModelCapabilities = useModelCapabilityStore((state) => state.refreshing);
+    const modelCapabilitiesError = useModelCapabilityStore((state) => state.error);
     const config = useConfigStore((state) => state.config);
     const webdav = useConfigStore((state) => state.webdav);
     const updateConfig = useConfigStore((state) => state.updateConfig);
@@ -159,6 +165,15 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
             message.error(error instanceof Error ? error.message : t("config.webdav.failed"));
         } finally {
             setSyncingWebdav(false);
+        }
+    };
+
+    const refreshDocumentedModels = async () => {
+        try {
+            const count = await refreshModelCapabilities();
+            message.success(t("config.modelCapabilities.refreshed", { count }));
+        } catch (error) {
+            message.error(t("config.modelCapabilities.refreshFailed", { error: error instanceof Error ? error.message : "" }));
         }
     };
 
@@ -267,6 +282,29 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                                     <Input.TextArea rows={4} value={config.systemPrompt} placeholder={t("config.preferences.systemPromptPlaceholder")} onChange={(event) => updateConfig("systemPrompt", event.target.value)} />
                                 </Form.Item>
                             </Form>
+                        ),
+                    },
+                    {
+                        key: "model-capabilities",
+                        label: t("config.tabs.modelCapabilities"),
+                        children: (
+                            <div className="space-y-4">
+                                <div>
+                                    <div className="mb-1 text-sm font-semibold">{t("config.modelCapabilities.title")}</div>
+                                    <p className="text-sm text-stone-500">{t("config.modelCapabilities.description")}</p>
+                                </div>
+                                <a href="https://docs.kkone.vip/" target="_blank" rel="noopener noreferrer" className="text-sm text-blue-600 hover:underline dark:text-blue-400">https://docs.kkone.vip/</a>
+                                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-stone-200 px-4 py-3 dark:border-stone-800">
+                                    <div className="space-y-1 text-sm text-stone-500">
+                                        <div>{t("config.modelCapabilities.modelCount", { count: modelCapabilities.length })}</div>
+                                        <div>{modelCapabilitiesSyncedAt ? t("config.modelCapabilities.lastSynced", { time: new Date(modelCapabilitiesSyncedAt).toLocaleString(locale) }) : t("config.modelCapabilities.notSynced")}</div>
+                                        {modelCapabilitiesError ? <div className="text-red-500">{modelCapabilitiesError}</div> : null}
+                                    </div>
+                                    <Button type="primary" icon={<RefreshCw className="size-4" />} loading={refreshingModelCapabilities} onClick={() => void refreshDocumentedModels()}>
+                                        {t("config.modelCapabilities.refresh")}
+                                    </Button>
+                                </div>
+                            </div>
                         ),
                     },
                     {

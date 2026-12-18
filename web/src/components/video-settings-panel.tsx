@@ -7,8 +7,10 @@ import { ImageSettingsTheme } from "@/components/image-settings-panel";
 import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceDurationOptions, seedancePixelLabel, seedanceRatioOptions, seedanceResolutionOptions } from "@/lib/seedance-video";
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio, parseVideoResolution, readVideoDimensions, VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN, videoRatioOptions } from "@/lib/media-size";
-import { getMiniMaxH3AspectRatioForSize, getMiniMaxH3SizeOptionsForRatio, isMiniMaxH3ResolutionSize, MINIMAX_H3_ASPECT_RATIOS, getVideoModelProfile, isVideoV2ModelKind, normalizeMiniMaxH3AspectRatio, normalizeVideoQualityForReferences, normalizeVideoRatioForModel, normalizeVideoSecondsForModel, normalizeVideoSizeForModel } from "@/lib/video-model";
+import { getMiniMaxH3AspectRatioForSize, getMiniMaxH3SizeOptionsForRatio, isMiniMaxH3ResolutionSize, getVideoModelProfile, normalizeMiniMaxH3AspectRatio, normalizeVideoQualityForReferences, normalizeVideoRatioForModel, normalizeVideoSecondsForModel, normalizeVideoSizeForModel } from "@/lib/video-model";
+import { getDocumentedModelType } from "@/lib/model-capability";
 import { modelOptionName, type AiConfig } from "@/stores/use-config-store";
+import { useModelCapabilityStore } from "@/stores/use-model-capability-store";
 
 const resolutionOptions = [
     { value: "480", label: "480p" },
@@ -39,18 +41,20 @@ type VideoSettingsPanelProps = {
 
 export function VideoSettingsPanel({ config, model: selectedModel, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5", referenceImageCount = 0 }: VideoSettingsPanelProps) {
     const { t } = useTranslation();
+    useModelCapabilityStore((state) => state.models);
     const videoModel = selectedModel || config.model || config.videoModel;
     const videoConfig = { ...config, model: videoModel };
+    const model = modelOptionName(videoModel);
+    const hasDocumentedCapabilities = getDocumentedModelType(model) === "video";
     if (isSeedanceVideoConfig(videoConfig)) {
         return <SeedanceVideoSettingsPanel config={config} model={videoModel} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} />;
     }
 
-    const model = modelOptionName(videoModel);
     const profile = getVideoModelProfile(model);
     if (profile.kind === "minimax-h3") {
         return <MiniMaxH3VideoSettingsPanel config={config} model={model} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} />;
     }
-    if (profile.kind !== "generic") {
+    if (profile.kind !== "generic" || hasDocumentedCapabilities) {
         return <RemoteVideoSettingsPanel config={config} model={model} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} referenceImageCount={referenceImageCount} />;
     }
 
@@ -192,8 +196,9 @@ function MiniMaxH3VideoSettingsPanel({ config, model, onConfigChange, theme, sho
     const profile = getVideoModelProfile(model);
     const seconds = normalizeVideoSecondsForModel(model, config.videoSeconds);
     const size = normalizeVideoSizeForModel(model, config.size);
-    const ratio = isMiniMaxH3ResolutionSize(size) ? normalizeMiniMaxH3AspectRatio(config.videoAspectRatio) : getMiniMaxH3AspectRatioForSize(size);
-    const sizes = getMiniMaxH3SizeOptionsForRatio(ratio);
+    const requestedRatio = isMiniMaxH3ResolutionSize(size) ? normalizeMiniMaxH3AspectRatio(config.videoAspectRatio) : getMiniMaxH3AspectRatioForSize(size);
+    const ratio = profile.ratios.includes(requestedRatio) ? requestedRatio : profile.ratios[0] || "16:9";
+    const sizes = getMiniMaxH3SizeOptionsForRatio(ratio).filter((item) => profile.sizes?.includes(item));
 
     const updateRatio = (nextRatio: string) => {
         const currentSizes = getMiniMaxH3SizeOptionsForRatio(ratio);
@@ -209,7 +214,7 @@ function MiniMaxH3VideoSettingsPanel({ config, model, onConfigChange, theme, sho
                 {showTitle ? <div className="text-lg font-semibold">{t("settingsPanels.video.title")}</div> : null}
                 <SettingGroup title={t("settingsPanels.video.ratio")} color={theme.node.muted}>
                     <div className="grid grid-cols-4 gap-2.5">
-                        {MINIMAX_H3_ASPECT_RATIOS.map((item) => (
+                        {profile.ratios.map((item) => (
                             <OptionPill key={item} selected={ratio === item} theme={theme} onClick={() => updateRatio(item)}>
                                 {item}
                             </OptionPill>
@@ -231,7 +236,6 @@ function MiniMaxH3VideoSettingsPanel({ config, model, onConfigChange, theme, sho
                     >
                         {sizes.map((item) => <option key={item} value={item}>{item}</option>)}
                     </select>
-                    <div className="text-[11px] leading-4 opacity-55">{ratio} 共 {sizes.length} 档：480P、768P、1080P、2K、4K。</div>
                 </SettingGroup>
                 <SettingGroup title={t("settingsPanels.video.seconds")} color={theme.node.muted}>
                     <div className="grid grid-cols-3 gap-2.5">
@@ -251,21 +255,18 @@ function RemoteVideoSettingsPanel({ config, model, onConfigChange, theme, showTi
     const { t } = useTranslation();
     const profile = getVideoModelProfile(model);
     const seconds = normalizeVideoSecondsForModel(model, config.videoSeconds);
-    const inputSeconds = config.videoSeconds || seconds;
+    const inputSeconds = config.videoSeconds === "" ? "" : seconds;
     const ratio = normalizeVideoRatioForModel(model, config.size);
     const quality = normalizeVideoQualityForReferences(model, config.vquality, referenceImageCount);
-    const isGrok = profile.kind === "grok";
-    const isV2Full = profile.kind === "video-v2-full";
-    const isV3 = profile.kind === "video-v3";
-    const isCustomDuration = isVideoV2ModelKind(profile.kind) || isV3;
-    const qualityOptions = isGrok && referenceImageCount > 1 ? profile.qualityOptions.filter((item) => item !== "1080p") : profile.qualityOptions;
+    const isCustomDuration = profile.customDuration === true;
+    const qualityOptions = profile.qualityOptions;
 
     return (
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
                 {showTitle ? <div className="text-lg font-semibold">{t("settingsPanels.video.title")}</div> : null}
                 <SettingGroup title={t("settingsPanels.video.ratio")} color={theme.node.muted}>
-                    <div className={`grid gap-2.5 ${isV2Full ? "grid-cols-2" : "grid-cols-3"}`}>
+                    <div className="grid grid-cols-3 gap-2.5">
                         {profile.ratios.map((item) => (
                             <OptionPill key={item} selected={ratio === item} theme={theme} onClick={() => onConfigChange("size", item)}>
                                 {item}
@@ -282,7 +283,6 @@ function RemoteVideoSettingsPanel({ config, model, onConfigChange, theme, showTi
                                 </OptionPill>
                             ))}
                         </div>
-                        {isGrok && referenceImageCount > 1 ? <div className="text-[11px] leading-4 opacity-55">{t("settingsPanels.video.multiReferenceResolution")}</div> : null}
                     </SettingGroup>
                 ) : null}
                 <SettingGroup title={t("settingsPanels.video.seconds")} color={theme.node.muted}>
@@ -291,19 +291,13 @@ function RemoteVideoSettingsPanel({ config, model, onConfigChange, theme, showTi
                     ) : (
                         <div className={`grid gap-2.5 ${profile.seconds.length === 1 ? "grid-cols-1" : "grid-cols-3"}`}>
                             {profile.seconds.map((value) => (
-                                <OptionPill key={value} selected={seconds === String(value)} disabled={isV2Full} theme={theme} onClick={() => onConfigChange("videoSeconds", String(value))}>
+                                <OptionPill key={value} selected={seconds === String(value)} theme={theme} onClick={() => onConfigChange("videoSeconds", String(value))}>
                                     {value}s
                                 </OptionPill>
                             ))}
                         </div>
                     )}
-                    {isGrok ? <NumberInput value={inputSeconds} min={1} max={15} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} /> : null}
                 </SettingGroup>
-                {isV3 ? (
-                    <SettingGroup title={t("settingsPanels.video.output")} color={theme.node.muted}>
-                        <SwitchRow label={t("settingsPanels.video.generateAudio")} checked={boolConfig(config.videoGenerateAudio, true)} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} />
-                    </SettingGroup>
-                ) : null}
             </div>
         </ImageSettingsTheme>
     );

@@ -1,3 +1,5 @@
+import { getDocumentedModelType, getModelCapability } from "@/lib/model-capability";
+
 export type VideoModelKind = "video-v1" | "video-v2" | "video-v2-fast" | "video-v2-full" | "video-v3" | "grok" | "minimax-h3" | "generic";
 
 export type VideoModelProfile = {
@@ -5,6 +7,10 @@ export type VideoModelProfile = {
     seconds: readonly number[];
     secondsMin?: number;
     secondsMax?: number;
+    secondsAreDiscrete?: boolean;
+    defaultSeconds?: number;
+    customDuration?: boolean;
+    defaultQuality?: string;
     ratios: readonly string[];
     maxImages: number;
     maxVideos: number;
@@ -19,133 +25,6 @@ export type VideoModelProfile = {
     sizes?: readonly string[];
     defaultSize?: string;
     defaultRatio?: string;
-};
-
-const VIDEO_V1_PROFILE: VideoModelProfile = {
-    kind: "video-v1",
-    seconds: [5, 10, 15],
-    ratios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
-    maxImages: 9,
-    maxVideos: 0,
-    maxAudios: 0,
-    imageMaxBytes: 12 * 1024 * 1024,
-    videoMaxBytes: 0,
-    audioMaxBytes: 0,
-    resolution: "fixed",
-    qualityOptions: ["720p"],
-};
-
-const VIDEO_V2_PROFILE: VideoModelProfile = {
-    kind: "video-v2",
-    seconds: Array.from({ length: 11 }, (_, index) => index + 5),
-    secondsMin: 5,
-    secondsMax: 15,
-    ratios: ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
-    maxImages: 9,
-    maxVideos: 3,
-    maxAudios: 3,
-    imageMaxBytes: 12 * 1024 * 1024,
-    videoMaxBytes: 48 * 1024 * 1024,
-    audioMaxBytes: 16 * 1024 * 1024,
-    resolution: "selectable",
-    qualityOptions: ["480p", "720p", "1080p"],
-};
-
-const VIDEO_V2_FULL_PROFILE: VideoModelProfile = {
-    kind: "video-v2-full",
-    seconds: [15],
-    ratios: ["16:9", "9:16"],
-    maxImages: 9,
-    maxVideos: 3,
-    maxAudios: 3,
-    imageMaxBytes: 12 * 1024 * 1024,
-    videoMaxBytes: 48 * 1024 * 1024,
-    audioMaxBytes: 16 * 1024 * 1024,
-    resolution: "fixed",
-    qualityOptions: ["720p"],
-};
-
-const VIDEO_V3_PROFILE: VideoModelProfile = {
-    kind: "video-v3",
-    seconds: Array.from({ length: 27 }, (_, index) => index + 4),
-    secondsMin: 4,
-    secondsMax: 30,
-    ratios: ["16:9", "1:1", "9:16", "21:9"],
-    defaultRatio: "16:9",
-    maxImages: 30,
-    maxVideos: 10,
-    maxAudios: 10,
-    imageMaxBytes: 20 * 1024 * 1024,
-    videoMaxBytes: Number.POSITIVE_INFINITY,
-    audioMaxBytes: Number.POSITIVE_INFINITY,
-    resolution: "selectable",
-    qualityOptions: ["480p", "720p"],
-};
-
-const VIDEO_V3_480P_PROFILE: VideoModelProfile = {
-    ...VIDEO_V3_PROFILE,
-    qualityOptions: ["480p"],
-    fixedQuality: "480p",
-};
-
-const VIDEO_V3_720P_PER_ITEM_PROFILE: VideoModelProfile = {
-    ...VIDEO_V3_PROFILE,
-    resolution: "fixed",
-    qualityOptions: ["720p"],
-    fixedQuality: "720p",
-};
-
-const VIDEO_V3_480P_PER_ITEM_PROFILE: VideoModelProfile = {
-    ...VIDEO_V3_PROFILE,
-    resolution: "fixed",
-    qualityOptions: ["480p"],
-    fixedQuality: "480p",
-};
-
-const MUSE_PROFILE: VideoModelProfile = {
-    ...VIDEO_V3_720P_PER_ITEM_PROFILE,
-    seconds: Array.from({ length: 47 }, (_, index) => index + 4),
-    secondsMax: 50,
-};
-
-const GROK_PROFILE: VideoModelProfile = {
-    kind: "grok",
-    seconds: Array.from({ length: 15 }, (_, index) => index + 1),
-    ratios: ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"],
-    maxImages: Number.POSITIVE_INFINITY,
-    maxVideos: 0,
-    maxAudios: 0,
-    imageMaxBytes: Number.POSITIVE_INFINITY,
-    videoMaxBytes: 0,
-    audioMaxBytes: 0,
-    resolution: "selectable",
-    qualityOptions: ["480p", "720p", "1080p"],
-};
-
-const VIDEO_V2_720P_PER_SECOND_PROFILE: VideoModelProfile = {
-    ...VIDEO_V2_PROFILE,
-    resolution: "fixed",
-    qualityOptions: ["720p"],
-    fixedQuality: "720p",
-};
-
-const VIDEO_V2_480P_PER_SECOND_PROFILE: VideoModelProfile = {
-    ...VIDEO_V2_PROFILE,
-    resolution: "fixed",
-    qualityOptions: ["480p"],
-    fixedQuality: "480p",
-};
-
-const VIDEO_V2_SPECIAL_PRICE_PROFILE: VideoModelProfile = {
-    ...VIDEO_V2_PROFILE,
-    maxImages: 9,
-    maxVideos: 3,
-    maxAudios: 3,
-};
-
-const VIDEO_V2_FAST_PROFILE: VideoModelProfile = {
-    ...VIDEO_V2_PROFILE,
-    kind: "video-v2-fast",
 };
 
 export const MINIMAX_H3_ASPECT_RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"] as const;
@@ -198,22 +77,6 @@ export function getMiniMaxH3AspectRatioForSize(size: string) {
     return match || "16:9";
 }
 
-const MINIMAX_H3_PROFILE: VideoModelProfile = {
-    kind: "minimax-h3",
-    seconds: Array.from({ length: 12 }, (_, index) => index + 4),
-    ratios: MINIMAX_H3_ASPECT_RATIOS,
-    sizes: MINIMAX_H3_ALL_SIZES,
-    defaultSize: "1920x1088",
-    maxImages: 9,
-    maxVideos: 3,
-    maxAudios: 3,
-    imageMaxBytes: 64 * 1024 * 1024,
-    videoMaxBytes: 64 * 1024 * 1024,
-    audioMaxBytes: 64 * 1024 * 1024,
-    resolution: "fixed",
-    qualityOptions: [],
-};
-
 const GENERIC_PROFILE: VideoModelProfile = {
     kind: "generic",
     seconds: [6, 10, 12, 16, 20],
@@ -228,32 +91,6 @@ const GENERIC_PROFILE: VideoModelProfile = {
     qualityOptions: [],
 };
 
-const CUSTOM_VIDEO_MODEL_NAMES = [
-    "video-v1",
-    "video-v2",
-    "video-v2-fast",
-    "video-v2-满血兜底版",
-    "video-v2-特价版",
-    "video-v2-720p（按秒计费）",
-    "video-v2-480p（按秒计费）",
-    "video-v2-480p（按条计费）",
-    "video-v3",
-    "video-v3-480p",
-    "video-v3-720p（按条计费）",
-    "video-v3-480p（按条计费）",
-    "video-v3-特价版",
-    "muse（按秒计费）",
-    "video-v3-flash-480p",
-    "video-v3-flash-720p",
-    "wan-3.0",
-    "seedance-2.5",
-    "seedance2.5",
-    "sd-2.5",
-    "sd2.5",
-    "minimax-h3",
-    "minimax-h3-933-1440p-gf",
-] as const;
-
 /** Removes provider display suffixes while keeping the submitted model name unchanged. */
 export function normalizeVideoModelName(model: string) {
     const raw = model.trim().toLowerCase();
@@ -264,26 +101,88 @@ export function normalizeVideoModelName(model: string) {
 
 export function isCustomVideoModelName(model: string) {
     const value = normalizeVideoModelName(model);
-    return (CUSTOM_VIDEO_MODEL_NAMES as readonly string[]).includes(value) || (value.includes("grok-imagine") && value.includes("video"));
+    return getDocumentedModelType(model) === "video" || getVideoProtocolKind(value) !== "generic";
 }
 
 export function getVideoModelProfile(model: string): VideoModelProfile {
     const value = normalizeVideoModelName(model);
-    if (value.includes("video-v1")) return VIDEO_V1_PROFILE;
-    if (value === "video-v2-满血兜底版") return VIDEO_V2_FULL_PROFILE;
-    if (value === "video-v2-fast") return VIDEO_V2_FAST_PROFILE;
-    if (value === "video-v2-特价版") return VIDEO_V2_SPECIAL_PRICE_PROFILE;
-    if (value === "video-v2-720p（按秒计费）") return VIDEO_V2_720P_PER_SECOND_PROFILE;
-    if (value === "video-v2-480p（按秒计费）" || value === "video-v2-480p（按条计费）") return VIDEO_V2_480P_PER_SECOND_PROFILE;
-    if (value.includes("video-v2")) return VIDEO_V2_PROFILE;
-    if (value === "video-v3-480p") return VIDEO_V3_480P_PROFILE;
-    if (value === "video-v3-720p（按条计费）" || value === "video-v3-flash-720p") return VIDEO_V3_720P_PER_ITEM_PROFILE;
-    if (value === "video-v3-480p（按条计费）" || value === "video-v3-flash-480p") return VIDEO_V3_480P_PER_ITEM_PROFILE;
-    if (value === "muse（按秒计费）") return MUSE_PROFILE;
-    if (["video-v3", "video-v3-特价版", "wan-3.0", "seedance-2.5", "seedance2.5", "sd-2.5", "sd2.5"].includes(value)) return VIDEO_V3_PROFILE;
-    if (value.includes("grok-imagine") && value.includes("video")) return GROK_PROFILE;
-    if (value.includes("minimax-h3")) return MINIMAX_H3_PROFILE;
-    return GENERIC_PROFILE;
+    const documentedProfile: VideoModelProfile = {
+        ...GENERIC_PROFILE,
+        kind: getVideoProtocolKind(value),
+        ...(value.includes("minimax-h3") ? { sizes: MINIMAX_H3_ALL_SIZES, defaultSize: "1920x1088", resolution: "fixed" as const, qualityOptions: [] } : {}),
+    };
+    if (getDocumentedModelType(model) !== "video") return documentedProfile;
+    return applyDocumentedVideoCapabilities(model, documentedProfile);
+}
+
+function getVideoProtocolKind(model: string): VideoModelKind {
+    if (model.includes("video-v1")) return "video-v1";
+    if (model === "video-v2-满血兜底版") return "video-v2-full";
+    if (model.includes("video-v2-fast")) return "video-v2-fast";
+    if (model.includes("video-v2")) return "video-v2";
+    if (model.includes("video-v3") || ["wan-3.0", "seedance-2.5", "seedance2.5", "sd-2.5", "sd2.5"].includes(model)) return "video-v3";
+    if (model === "muse（按秒计费）") return "video-v3";
+    if (model.includes("grok-imagine") && model.includes("video")) return "grok";
+    if (model.includes("minimax-h3")) return "minimax-h3";
+    return "generic";
+}
+
+function applyDocumentedVideoCapabilities(model: string, profile: VideoModelProfile): VideoModelProfile {
+    const capability = getModelCapability(model);
+    if (!capability || capability.model_type === "image") return profile;
+
+    const documentedResolutions = capability.supported_resolutions?.filter(Boolean);
+    const qualityOptions = profile.kind === "minimax-h3" || !documentedResolutions?.length
+        ? profile.qualityOptions
+        : Array.from(new Set(documentedResolutions.map(normalizeDocumentedResolution)));
+    const exactSeconds = capability.notes?.match(/仅支持\s*((?:\d+\s*[、,，]\s*)*\d+)\s*秒/)?.[1]
+        ?.split(/[、,，]/)
+        .map((value) => Number(value.trim()))
+        .filter((value) => Number.isInteger(value) && value > 0);
+    const minSeconds = capability.duration?.min_seconds;
+    const maxSeconds = capability.duration?.max_seconds;
+    const documentedSeconds = [capability.duration?.default_seconds, minSeconds, maxSeconds].find((value): value is number => typeof value === "number");
+    const seconds = exactSeconds?.length
+        ? exactSeconds
+        : typeof minSeconds === "number" && typeof maxSeconds === "number" && maxSeconds >= minSeconds
+          ? Array.from({ length: maxSeconds - minSeconds + 1 }, (_, index) => minSeconds + index)
+          : documentedSeconds !== undefined ? [documentedSeconds] : profile.seconds;
+    const fixedQuality = documentedResolutions?.length === 1 && profile.kind !== "minimax-h3"
+        ? normalizeDocumentedResolution(documentedResolutions[0])
+        : profile.fixedQuality;
+    const documentedH3Resolutions = new Set((documentedResolutions || []).map(normalizeDocumentedResolution));
+    const sizes = profile.kind === "minimax-h3" && documentedResolutions?.length
+        ? profile.sizes?.filter((size) => {
+            if (size === "2K" || size === "4K") return documentedH3Resolutions.has(size);
+            return MINIMAX_H3_ASPECT_RATIOS.some((ratio) => {
+                const index = getMiniMaxH3SizeOptionsForRatio(ratio).indexOf(size);
+                if (index < 0) return false;
+                return documentedH3Resolutions.has(["480P", "768P", "1080P"][index] || "");
+            });
+        })
+        : profile.sizes;
+
+    return {
+        ...profile,
+        ...(sizes ? { sizes } : {}),
+        ratios: capability.supported_ratios?.length ? capability.supported_ratios : profile.ratios,
+        defaultRatio: capability.default_ratio || profile.defaultRatio,
+        seconds,
+        ...(typeof minSeconds === "number" ? { secondsMin: minSeconds } : {}),
+        ...(typeof maxSeconds === "number" ? { secondsMax: maxSeconds } : {}),
+        ...(typeof capability.duration?.default_seconds === "number" ? { defaultSeconds: capability.duration.default_seconds } : {}),
+        customDuration: !exactSeconds?.length && typeof minSeconds === "number" && typeof maxSeconds === "number" && maxSeconds > minSeconds,
+        ...(exactSeconds?.length ? { secondsAreDiscrete: true } : {}),
+        ...(capability.default_resolution ? { defaultQuality: normalizeDocumentedResolution(capability.default_resolution) } : {}),
+        ...(typeof capability.reference_limits?.images?.max === "number" ? { maxImages: capability.reference_limits.images.max } : {}),
+        ...(typeof capability.reference_limits?.videos?.max === "number" ? { maxVideos: capability.reference_limits.videos.max } : {}),
+        ...(typeof capability.reference_limits?.audios?.max === "number" ? { maxAudios: capability.reference_limits.audios.max } : {}),
+        ...(qualityOptions.length ? { qualityOptions, resolution: qualityOptions.length === 1 ? "fixed" : "selectable", fixedQuality } : {}),
+    };
+}
+
+function normalizeDocumentedResolution(value: string) {
+    return /^\d+p$/i.test(value) ? value.toLowerCase() : value.toUpperCase();
 }
 
 export function isVideoV2ModelKind(kind: VideoModelKind) {
@@ -293,13 +192,12 @@ export function isVideoV2ModelKind(kind: VideoModelKind) {
 export function normalizeVideoSecondsForModel(model: string, value: string | number) {
     const profile = getVideoModelProfile(model);
     const requested = Number(value);
-    if (profile.kind === "grok" && Number.isFinite(requested)) return String(Math.min(15, Math.max(1, Math.floor(requested))));
+    if (profile.secondsAreDiscrete) return String(Number.isFinite(requested) && profile.seconds.includes(Math.floor(requested)) ? Math.floor(requested) : profile.seconds[0] ?? profile.defaultSeconds ?? 6);
     if (Number.isFinite(requested) && profile.secondsMin !== undefined && profile.secondsMax !== undefined) {
         return String(Math.min(profile.secondsMax, Math.max(profile.secondsMin, Math.floor(requested))));
     }
     if (Number.isFinite(requested) && profile.seconds.includes(Math.floor(requested))) return String(Math.floor(requested));
-    if (profile.kind === "grok") return "5";
-    const fallback = profile.secondsMin ?? profile.seconds[0] ?? 6;
+    const fallback = profile.defaultSeconds ?? profile.secondsMin ?? profile.seconds[0] ?? 6;
     return String(fallback);
 }
 
@@ -351,33 +249,19 @@ export function normalizeVideoSizeForModel(model: string, value: string) {
 export function normalizeVideoQualityForModel(model: string, value: string) {
     const profile = getVideoModelProfile(model);
     if (profile.fixedQuality) return profile.fixedQuality;
-    if (profile.kind === "video-v1") return "720p";
-    if (profile.kind === "video-v2-full") return "720p";
-    if (profile.kind === "video-v3") {
-        const raw = String(value || "").trim().toLowerCase();
-        // "720" is the legacy global default token; QY defaults to 480p.
-        if (raw === "720") return "480p";
-        const normalized = raw.replace(/p$/, "");
-        return normalized === "720" ? "720p" : "480p";
-    }
-    if (isVideoV2ModelKind(profile.kind) || profile.kind === "grok") {
-        const normalized = String(value || "")
-            .trim()
-            .toLowerCase()
-            .replace(/p$/, "");
-        return ["480", "720", "1080"].includes(normalized) ? `${normalized}p` : "720p";
-    }
-    return value;
+    const normalized = String(value || "").trim().toLowerCase().replace(/p$/, "");
+    const requested = /^\d+$/.test(normalized) ? `${normalized}p` : normalized;
+    if (profile.qualityOptions.includes(requested)) return requested;
+    return profile.defaultQuality || profile.qualityOptions[0] || value;
 }
 
-export function normalizeVideoQualityForReferences(model: string, value: string, imageCount = 0) {
-    const quality = normalizeVideoQualityForModel(model, value);
-    return getVideoModelProfile(model).kind === "grok" && imageCount > 1 && quality === "1080p" ? "720p" : quality;
+export function normalizeVideoQualityForReferences(model: string, value: string, _imageCount = 0) {
+    return normalizeVideoQualityForModel(model, value);
 }
 
 export function normalizeVideoSettingsForModel(model: string, settings: { seconds: string; size: string; quality: string }) {
     const profile = getVideoModelProfile(model);
-    if (profile.kind === "generic") return settings;
+    if (profile.kind === "generic" && !getModelCapability(model)) return settings;
     return {
         seconds: normalizeVideoSecondsForModel(model, settings.seconds),
         size: normalizeVideoSizeForModel(model, settings.size),

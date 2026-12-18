@@ -1,10 +1,12 @@
-import axios from "axios";
+import axios, { type Method } from "axios";
 import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
 import { ensureReferenceMentions, imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { dataUrlToFile, readFileAsDataUrl } from "@/lib/image-utils";
 import { getVideoModelProfile, inferMiniMaxH3WorkflowId, isMiniMaxH3ResolutionSize, isVideoV2ModelKind, normalizeMiniMaxH3AspectRatio, normalizeVideoQualityForReferences, normalizeVideoQualityForModel, normalizeVideoRatioForModel, normalizeVideoSecondsForModel, normalizeVideoSizeForModel } from "@/lib/video-model";
+import { getModelCapability } from "@/lib/model-capability";
+import { initializeModelCapabilities } from "@/services/api/model-capabilities";
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio } from "@/lib/media-size";
 import { compileVideoV1Prompt, normalizeVideoV2Prompt } from "@/lib/video-reference-prompt";
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile, type UploadedFile, type UploadMediaOptions } from "@/services/file-storage";
@@ -78,6 +80,24 @@ function aiHeaders(config: AiConfig, contentType?: string) {
     };
 }
 
+function videoRatioField(model: string, fallback: string) {
+    return getModelCapability(model)?.ratio_field?.trim() || fallback;
+}
+
+async function createVideoRequest(config: AiConfig, model: string, fallbackEndpoint: string, data: Record<string, unknown>, options?: RequestOptions, acceptJson = false) {
+    const capabilities = getModelCapability(model)?.video_capabilities;
+    const endpoint = capabilities?.generation_endpoint?.trim() || fallbackEndpoint;
+    const contentType = capabilities?.generation_content_type?.trim() || "application/json";
+    const response = await axios.request<ApiVideoResponse>({
+        url: aiApiUrl(config, endpoint.replace(/^\/v1(?=\/)/, "")),
+        method: (capabilities?.generation_method?.trim().toLowerCase() || "post") as Method,
+        data,
+        headers: { ...aiHeaders(config, contentType), ...(acceptJson ? { Accept: "application/json" } : {}) },
+        signal: options?.signal,
+    });
+    return response.data;
+}
+
 export async function requestVideoGeneration(config: AiConfig, prompt: string, references: ReferenceImage[] = [], videoReferencesOrOptions: ReferenceVideo[] | VideoMediaOptions = [], audioReferences: ReferenceAudio[] = [], options?: RequestOptions): Promise<VideoGenerationResult> {
     const mediaOptions = normalizeVideoMediaOptions(videoReferencesOrOptions, audioReferences, options);
     return waitForVideoGenerationTask(config, await createVideoGenerationTask(config, prompt, references, mediaOptions), mediaOptions);
@@ -108,11 +128,13 @@ function videoTaskFailed(message: string) {
 }
 
 export async function createVideoGenerationTask(config: AiConfig, prompt: string, references: ReferenceImage[] = [], videoReferencesOrOptions: ReferenceVideo[] | VideoMediaOptions = [], audioReferences: ReferenceAudio[] = [], options?: RequestOptions): Promise<VideoGenerationTask> {
+    await initializeModelCapabilities();
     const mediaOptions = normalizeVideoMediaOptions(videoReferencesOrOptions, audioReferences, options);
     const videoReferences = mediaOptions.videos || [];
     const audioReferenceItems = mediaOptions.audios || [];
     const normalizedPrompt = normalizeVideoReferencePrompt(prompt, references, videoReferences, audioReferenceItems);
     const selectedModel = (config.model || config.videoModel).trim();
+    validateDocumentedVideoReferenceLimits(selectedModel, references, videoReferences, audioReferenceItems);
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
     const script = resolveModelScript(config, selectedModel);
     if (script) return createPluginVideoTask(requestConfig, selectedModel, script, normalizedPrompt, references, mediaOptions);
@@ -148,6 +170,14 @@ function normalizeVideoReferencePrompt(prompt: string, references: ReferenceImag
     );
 }
 
+function validateDocumentedVideoReferenceLimits(model: string, references: ReferenceImage[], videos: ReferenceVideo[], audios: ReferenceAudio[]) {
+    if (!getModelCapability(model)) return;
+    const profile = getVideoModelProfile(modelOptionName(model));
+    if (references.length > profile.maxImages) throw new Error(profile.maxImages ? `当前模型最多支持 ${profile.maxImages} 张参考图` : "当前模型不支持参考图");
+    if (videos.length > profile.maxVideos) throw new Error(profile.maxVideos ? `当前模型最多支持 ${profile.maxVideos} 个参考视频` : "当前模型不支持参考视频");
+    if (audios.length > profile.maxAudios) throw new Error(profile.maxAudios ? `当前模型最多支持 ${profile.maxAudios} 个参考音频` : "当前模型不支持参考音频");
+}
+
 export async function pollVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
     if (task.provider === "plugin") {
         const result = pluginVideoResults.get(task.id);
@@ -170,15 +200,31 @@ export async function pollVideoGenerationTask(config: AiConfig, task: VideoGener
 async function createPluginVideoTask(config: AiConfig, model: string, script: string, prompt: string, references: ReferenceImage[], options?: VideoMediaOptions): Promise<VideoGenerationTask> {
     if (!config.baseUrl.trim()) throw new Error(apiText("baseUrlRequired"));
     if (!config.apiKey.trim()) throw new Error(apiText("apiKeyRequired"));
-    const profile = getVideoModelProfile(modelOptionName(model));
+    const modelName = modelOptionName(model);
+    const profile = getVideoModelProfile(modelName);
+    const documented = Boolean(getModelCapability(modelName));
     const requestConfig = {
         ...config,
         vquality: normalizeVideoQualityForReferences(model, config.vquality, references.length),
-        ...(profile.kind === "minimax-h3" ? { videoSeconds: normalizeVideoSecondsForModel(model, config.videoSeconds), size: normalizeVideoSizeForModel(model, config.size) } : {}),
+        ...(profile.kind === "minimax-h3" || documented ? { videoSeconds: normalizeVideoSecondsForModel(modelName, config.videoSeconds) } : {}),
+        ...(profile.kind === "minimax-h3" ? { size: normalizeVideoSizeForModel(modelName, config.size) } : documented ? { size: normalizeVideoRatioForModel(modelName, config.size) } : {}),
     };
     const refs = await Promise.all(references.map((image) => imageToDataUrl(image)));
     const videos = await Promise.all((options?.videos || []).map((video) => referenceMediaToFile(video, "ref.mp4", "invalidReferenceVideo", options)));
     const audios = await Promise.all((options?.audios || []).map((audio) => referenceMediaToFile(audio, "ref.mp3", "invalidReferenceAudio", options)));
+    const params: Record<string, unknown> = {
+        seconds: documented ? normalizeVideoSecondsForModel(modelName, requestConfig.videoSeconds) : normalizeVideoSeconds(requestConfig.videoSeconds),
+        size: normalizeVideoSize(requestConfig.size, requestConfig.vquality),
+        resolution: normalizeVideoResolution(requestConfig.vquality),
+        ratio: videoAspectRatio(requestConfig.size),
+        generateAudio: boolConfig(requestConfig.videoGenerateAudio, true),
+        watermark: boolConfig(requestConfig.videoWatermark, false),
+        mode: resolveVideoMode(requestConfig.videoMode, refs.length),
+    };
+    if (documented) {
+        const ratioField = videoRatioField(modelName, "ratio");
+        if (ratioField !== "ratio") setRequestParamPath(params, ratioField, normalizeVideoRatioForModel(modelName, requestConfig.size));
+    }
     const result = videoPluginResult(
         await runModelPlugin({
             capability: "video",
@@ -188,21 +234,25 @@ async function createPluginVideoTask(config: AiConfig, model: string, script: st
             images: refs,
             videos,
             audios,
-            params: {
-                seconds: normalizeVideoSeconds(requestConfig.videoSeconds),
-                size: normalizeVideoSize(requestConfig.size, requestConfig.vquality),
-                resolution: normalizeVideoResolution(requestConfig.vquality),
-                ratio: videoAspectRatio(requestConfig.size),
-                generateAudio: boolConfig(requestConfig.videoGenerateAudio, true),
-                watermark: boolConfig(requestConfig.videoWatermark, false),
-                mode: resolveVideoMode(requestConfig.videoMode, refs.length),
-            },
+            params,
             signal: options?.signal,
         }),
     );
     const id = nanoid();
     pluginVideoResults.set(id, result);
     return { id, provider: "plugin", model };
+}
+
+function setRequestParamPath(target: Record<string, unknown>, path: string, value: unknown) {
+    const keys = path.split(".").filter(Boolean);
+    if (!keys.length) return;
+    let current = target;
+    for (const key of keys.slice(0, -1)) {
+        const nested = current[key];
+        if (!nested || typeof nested !== "object" || Array.isArray(nested)) current[key] = {};
+        current = current[key] as Record<string, unknown>;
+    }
+    current[keys[keys.length - 1]] = value;
 }
 
 function videoPluginResult(result: unknown): VideoGenerationResult {
@@ -232,16 +282,23 @@ export async function storeGeneratedVideo(result: VideoGenerationResult, options
 }
 
 async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: string, references: ReferenceImage[], options?: VideoMediaOptions): Promise<VideoGenerationTask> {
+    const modelName = modelOptionName(model);
+    const profile = getVideoModelProfile(modelName);
+    const documented = Boolean(getModelCapability(modelName));
+    if (documented && references.length > profile.maxImages) throw new Error(profile.maxImages ? `当前模型最多支持 ${profile.maxImages} 张参考图` : "当前模型不支持参考图");
+    if (documented && (options?.videos?.length || 0) > profile.maxVideos) throw new Error(profile.maxVideos ? `当前模型最多支持 ${profile.maxVideos} 个参考视频` : "当前模型不支持参考视频");
+    if (documented && (options?.audios?.length || 0) > profile.maxAudios) throw new Error(profile.maxAudios ? `当前模型最多支持 ${profile.maxAudios} 个参考音频` : "当前模型不支持参考音频");
     const images = await Promise.all(references.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
     const videos = await Promise.all((options?.videos || []).map((video) => referenceMediaToFile(video, "ref.mp4", "invalidReferenceVideo", options)));
     const audios = await Promise.all((options?.audios || []).map((audio) => referenceMediaToFile(audio, "ref.mp3", "invalidReferenceAudio", options)));
     const mode = resolveVideoMode(config.videoMode, images.length);
     const body = new FormData();
-    body.append("model", modelOptionName(model));
+    body.append("model", modelName);
     body.append("prompt", prompt);
-    body.append("seconds", normalizeVideoSeconds(config.videoSeconds));
+    body.append("seconds", documented ? normalizeVideoSecondsForModel(modelName, config.videoSeconds) : normalizeVideoSeconds(config.videoSeconds));
     body.append("size", normalizeVideoSize(config.size, config.vquality) || "1280x720");
     body.append("resolution_name", normalizeVideoResolution(config.vquality));
+    if (documented) body.append(videoRatioField(modelName, "aspect_ratio"), normalizeVideoRatioForModel(modelName, config.size));
     body.append("generate_audio", String(boolConfig(config.videoGenerateAudio, true)));
     body.append("watermark", String(boolConfig(config.videoWatermark, false)));
     body.append("mode", mode);
@@ -270,11 +327,11 @@ async function createVideoV1Task(config: AiConfig, model: string, prompt: string
         model: modelOptionName(model),
         prompt: compileVideoV1Prompt(prompt, references.length),
         duration: Number(normalizeVideoSecondsForModel(model, config.videoSeconds)),
-        aspect_ratio: normalizeVideoRatioForModel(model, config.size),
     };
+    payload[videoRatioField(model, "aspect_ratio")] = normalizeVideoRatioForModel(model, config.size);
     if (media.images.length) payload.images = media.images;
     try {
-        const created = unwrapVideoResponse((await axios.post<ApiVideoResponse>(aiApiUrl(config, "/video/generations"), payload, { headers: aiHeaders(config, "application/json"), signal: options?.signal })).data);
+        const created = unwrapVideoResponse(await createVideoRequest(config, modelOptionName(model), "/video/generations", payload, options));
         const id = taskIdOf(created);
         if (!id) throw new Error(apiText("noVideoTaskId"));
         return { id, provider: "video-v1", model };
@@ -290,19 +347,19 @@ async function createVideoV2Task(config: AiConfig, model: string, prompt: string
     if (videoReferences.length > profile.maxVideos) throw new Error(profile.maxVideos ? `video-v2 最多支持 ${profile.maxVideos} 个参考视频` : "当前模型不支持参考视频");
     if (audioReferences.length > profile.maxAudios) throw new Error(profile.maxAudios ? `video-v2 最多支持 ${profile.maxAudios} 个参考音频` : "当前模型不支持参考音频");
     const media = await resolveReferenceMediaUrls(references, videoReferences, audioReferences);
-    const payload = {
+    const payload: Record<string, unknown> = {
         model: modelOptionName(model),
         prompt: normalizeVideoV2Prompt(prompt, { images: media.images.length, videos: media.videos.length, audios: media.audios.length }),
         images: media.images,
         videos: media.videos,
         audios: media.audios,
-        aspect_ratio: normalizeVideoRatioForModel(model, config.size),
         duration: Number(normalizeVideoSecondsForModel(model, config.videoSeconds)),
         resolution: normalizeVideoQualityForModel(model, config.vquality),
         generate_audio: boolConfig(config.videoGenerateAudio, true),
     };
+    payload[videoRatioField(model, "aspect_ratio")] = normalizeVideoRatioForModel(model, config.size);
     try {
-        const created = unwrapVideoResponse((await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), payload, { headers: aiHeaders(config, "application/json"), signal: options?.signal })).data);
+        const created = unwrapVideoResponse(await createVideoRequest(config, modelOptionName(model), "/videos", payload, options));
         const id = taskIdOf(created);
         if (!id) throw new Error(apiText("noVideoTaskId"));
         return { id, provider: "video-v2", model };
@@ -318,17 +375,17 @@ async function createVideoV2FullTask(config: AiConfig, model: string, prompt: st
     if (!prompt.trim()) throw new Error(apiText("videoPromptRequired"));
     if (Array.from(prompt).length > 4000) throw new Error("video-v2-满血兜底版提示词不能超过 4000 个字符");
     const media = await resolveReferenceMediaUrls(references.slice(0, profile.maxImages), videoReferences.slice(0, profile.maxVideos), audioReferences.slice(0, profile.maxAudios));
-    const payload = {
+    const payload: Record<string, unknown> = {
         model: modelName,
         prompt: normalizeVideoV2Prompt(prompt, { images: media.images.length, videos: media.videos.length, audios: media.audios.length }),
         images: media.images,
         videos: media.videos,
         audios: media.audios,
-        aspect_ratio: normalizeVideoRatioForModel(modelName, config.size),
         duration: Number(normalizeVideoSecondsForModel(modelName, config.videoSeconds)),
     };
+    payload[videoRatioField(modelName, "aspect_ratio")] = normalizeVideoRatioForModel(modelName, config.size);
     try {
-        const created = unwrapVideoResponse((await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), payload, { headers: aiHeaders(config, "application/json"), signal: options?.signal })).data);
+        const created = unwrapVideoResponse(await createVideoRequest(config, modelName, "/videos", payload, options));
         const id = taskIdOf(created);
         if (!id) throw new Error(apiText("noVideoTaskId"));
         return { id, provider: "video-v2-full", model };
@@ -359,15 +416,15 @@ async function createVideoV3Task(config: AiConfig, model: string, prompt: string
             model: modelName,
             prompt: prompt.trim(),
             duration,
-            aspect_ratio: normalizeVideoRatioForModel(modelName, config.size),
             resolution: normalizeVideoQualityForModel(modelName, config.vquality),
             audio: boolConfig(config.videoGenerateAudio, true),
         };
+        payload[videoRatioField(modelName, "aspect_ratio")] = normalizeVideoRatioForModel(modelName, config.size);
         if (images.length) payload.images = images;
         if (videos.length) payload.videos = videos;
         if (audios.length) payload.audios = audios;
         try {
-            const created = unwrapVideoResponse((await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos/generations"), payload, { headers: { ...aiHeaders(config, "application/json"), Accept: "application/json" }, signal: options?.signal })).data);
+            const created = unwrapVideoResponse(await createVideoRequest(config, modelName, "/videos/generations", payload, options, true));
             const id = taskIdOf(created);
             if (!id) throw new Error(apiText("noVideoTaskId"));
             return { id, provider: "video-v3-qy", model };
@@ -380,15 +437,15 @@ async function createVideoV3Task(config: AiConfig, model: string, prompt: string
         model: modelName,
         prompt: prompt.trim(),
         duration,
-        ratio: normalizeVideoRatioForModel(modelName, config.size),
         resolution: normalizeVideoQualityForModel(modelName, config.vquality),
         generate_audio: boolConfig(config.videoGenerateAudio, true),
     };
+    payload[videoRatioField(modelName, "ratio")] = normalizeVideoRatioForModel(modelName, config.size);
     if (images.length) payload.images = images;
     if (videos.length) payload.videos = videos;
     if (audios.length) payload.audios = audios;
     try {
-        const created = unwrapVideoResponse((await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), payload, { headers: { ...aiHeaders(config, "application/json"), Accept: "application/json" }, signal: options?.signal })).data);
+        const created = unwrapVideoResponse(await createVideoRequest(config, modelName, "/videos", payload, options, true));
         const id = taskIdOf(created);
         if (!id) throw new Error(apiText("noVideoTaskId"));
         return { id, provider: "video-v3", model };
@@ -420,13 +477,13 @@ async function createMiniMaxH3Task(config: AiConfig, model: string, prompt: stri
         seconds: Number(normalizeVideoSecondsForModel(modelName, config.videoSeconds)),
         size,
     };
-    if (isMiniMaxH3ResolutionSize(size)) payload.aspect_ratio = normalizeMiniMaxH3AspectRatio(config.videoAspectRatio);
+    if (isMiniMaxH3ResolutionSize(size)) payload[videoRatioField(modelName, "aspect_ratio")] = normalizeMiniMaxH3AspectRatio(config.videoAspectRatio);
     if (images.length) payload.images = images.slice(0, profile.maxImages);
     if (videos.length) payload.reference_videos = videos.slice(0, profile.maxVideos);
     if (audios.length) payload.reference_audios = audios.slice(0, profile.maxAudios);
     try {
         const created = unwrapVideoResponse(
-            (await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), payload, { headers: { ...aiHeaders(config, "application/json"), Accept: "application/json" }, signal: options?.signal })).data,
+            await createVideoRequest(config, modelName, "/videos", payload, options, true),
         );
         const id = taskIdOf(created);
         if (!id) throw new Error(apiText("noVideoTaskId"));
@@ -445,7 +502,7 @@ async function createGrokTask(config: AiConfig, model: string, prompt: string, r
     body.append("model", modelOptionName(model));
     body.append("prompt", prompt);
     body.append("seconds", normalizeVideoSecondsForModel(model, config.videoSeconds));
-    body.append("aspect_ratio", normalizeVideoRatioForModel(model, config.size));
+    body.append(videoRatioField(model, "aspect_ratio"), normalizeVideoRatioForModel(model, config.size));
     body.append("resolution", normalizeVideoQualityForReferences(model, config.vquality, references.length));
     for (const reference of references) {
         const file = dataUrlToFile({ ...reference, dataUrl: await imageToDataUrl(reference) });

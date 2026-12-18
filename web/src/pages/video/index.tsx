@@ -15,6 +15,7 @@ import { clampVideoSeconds } from "@/lib/media-size";
 import { formatBytes, formatDuration } from "@/lib/image-utils";
 import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceReferenceLabel, seedanceVideoReferenceError, seedanceVideoReferenceHint, SEEDANCE_REFERENCE_LIMITS, SEEDANCE_VIDEO_MIME_TYPES } from "@/lib/seedance-video";
 import { getVideoModelProfile, normalizeVideoQualityForReferences, normalizeVideoSecondsForModel, normalizeVideoSizeForModel } from "@/lib/video-model";
+import { getModelCapability } from "@/lib/model-capability";
 import { deleteStoredMedia, resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
 import { resolveImageUrl, ensureImagePreview, getImagePreviewRevision, previewUrlFor, subscribeImagePreviews, uploadImage } from "@/services/image-storage";
 import { createVideoGenerationTask, pollVideoGenerationTask, storeGeneratedVideo, type VideoGenerationTask } from "@/services/api/video";
@@ -22,6 +23,7 @@ import { useAssetStore } from "@/stores/use-asset-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
 import { modelOptionLabel, modelOptionName, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
+import { useModelCapabilityStore } from "@/stores/use-model-capability-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import i18n from "@/i18n";
@@ -109,9 +111,10 @@ export default function VideoPage() {
     const agentTaskIdRef = useRef<string | undefined>(undefined);
 
     const model = effectiveConfig.videoModel || effectiveConfig.model;
+    const modelCapabilities = useModelCapabilityStore((state) => state.models);
     const canGenerate = Boolean(prompt.trim());
-    const referenceLimits = useMemo(() => getVideoReferenceLimits(effectiveConfig, model), [effectiveConfig, model]);
-    const modelProfile = useMemo(() => getVideoModelProfile(modelOptionName(model)), [model]);
+    const referenceLimits = useMemo(() => getVideoReferenceLimits(effectiveConfig, model), [effectiveConfig, model, modelCapabilities]);
+    const modelProfile = useMemo(() => getVideoModelProfile(modelOptionName(model)), [model, modelCapabilities]);
     const supportsImageReferences = referenceLimits.images > 0;
     const supportsVideoReferences = referenceLimits.videos > 0;
     const supportsAudioReferences = referenceLimits.audios > 0;
@@ -133,14 +136,14 @@ export default function VideoPage() {
     }, [referenceLimits]);
 
     useEffect(() => {
-        if (isSeedanceVideoConfig({ ...effectiveConfig, model }) || modelProfile.kind === "generic") return;
+        if (isSeedanceVideoConfig({ ...effectiveConfig, model }) || (modelProfile.kind === "generic" && !getModelCapability(model))) return;
         const seconds = normalizeVideoSecondsForModel(model, effectiveConfig.videoSeconds);
         const size = normalizeVideoSizeForModel(model, effectiveConfig.size);
         const quality = normalizeVideoQualityForReferences(model, effectiveConfig.vquality, references.length);
         if (effectiveConfig.videoSeconds !== seconds) updateConfig("videoSeconds", seconds);
         if (effectiveConfig.size !== size) updateConfig("size", size);
         if (effectiveConfig.vquality !== quality) updateConfig("vquality", quality);
-    }, [effectiveConfig, model, modelProfile.kind, references.length, updateConfig]);
+    }, [effectiveConfig, model, modelCapabilities, modelProfile.kind, references.length, updateConfig]);
 
     const addReferences = async (files?: FileList | null) => {
         const selectedFiles = Array.from(files || []);
@@ -1025,14 +1028,16 @@ function videoPollInterval(provider: VideoGenerationTask["provider"]) {
 
 function buildVideoConfig(config: AiConfig, model: string, referenceImageCount = 0): AiConfig {
     const seedance = isSeedanceVideoConfig({ ...config, model });
-    const profile = getVideoModelProfile(modelOptionName(model));
+    const modelName = modelOptionName(model);
+    const profile = getVideoModelProfile(modelName);
+    const constrained = profile.kind !== "generic" || Boolean(getModelCapability(modelName));
     return {
         ...config,
         model,
         videoModel: model,
-        size: seedance ? normalizeSeedanceRatio(config.size) : profile.kind === "generic" ? normalizeVideoSize(config.size, config.vquality) : normalizeVideoSizeForModel(model, config.size),
-        videoSeconds: seedance ? String(normalizeSeedanceDuration(config.videoSeconds)) : profile.kind === "generic" ? normalizeVideoSeconds(config.videoSeconds) : normalizeVideoSecondsForModel(model, config.videoSeconds),
-        vquality: seedance ? normalizeSeedanceResolution(config.vquality) : profile.kind === "generic" ? normalizeResolution(config.vquality) : normalizeVideoQualityForReferences(model, config.vquality, referenceImageCount),
+        size: seedance ? normalizeSeedanceRatio(config.size) : constrained ? normalizeVideoSizeForModel(modelName, config.size) : normalizeVideoSize(config.size, config.vquality),
+        videoSeconds: seedance ? String(normalizeSeedanceDuration(config.videoSeconds)) : constrained ? normalizeVideoSecondsForModel(modelName, config.videoSeconds) : normalizeVideoSeconds(config.videoSeconds),
+        vquality: seedance ? normalizeSeedanceResolution(config.vquality) : constrained ? normalizeVideoQualityForReferences(modelName, config.vquality, referenceImageCount) : normalizeResolution(config.vquality),
         videoGenerateAudio: String(boolConfig(config.videoGenerateAudio, true)),
         videoWatermark: String(boolConfig(config.videoWatermark, false)),
         videoMode: config.videoMode === "reference" ? "reference" : "frames",

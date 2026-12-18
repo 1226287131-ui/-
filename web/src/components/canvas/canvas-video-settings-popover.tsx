@@ -6,8 +6,10 @@ import { Button } from "antd";
 import { VideoSettingsPanel, videoAspectRatioLabel, videoModeLabel, videoResolutionLabel, videoSecondsLabel, videoSizeLabel } from "@/components/video-settings-panel";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { getMiniMaxH3AspectRatioForSize, isMiniMaxH3ResolutionSize, getVideoModelProfile, normalizeMiniMaxH3AspectRatio, normalizeVideoQualityForReferences, normalizeVideoSecondsForModel, normalizeVideoSizeForModel } from "@/lib/video-model";
+import { getModelCapability } from "@/lib/model-capability";
 import { modelOptionName } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
+import { useModelCapabilityStore } from "@/stores/use-model-capability-store";
 import type { AiConfig } from "@/stores/use-config-store";
 
 type CanvasVideoSettingsPopoverProps = {
@@ -20,16 +22,16 @@ type CanvasVideoSettingsPopoverProps = {
 
 export function CanvasVideoSettingsPopover({ config, onConfigChange, buttonClassName, placement = "topLeft", referenceImageCount = 0 }: CanvasVideoSettingsPopoverProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    useModelCapabilityStore((state) => state.models);
     const selectedModel = config.model || config.videoModel;
     const model = modelOptionName(selectedModel);
     const profile = getVideoModelProfile(model);
-    const isVideoV2Full = profile.kind === "video-v2-full";
+    const usesGenericSettings = profile.kind === "generic" && !getModelCapability(model);
     const isMiniMaxH3 = profile.kind === "minimax-h3";
-    const isVideoV3 = profile.kind === "video-v3";
-    const seconds = isVideoV2Full ? "15" : profile.kind === "generic" ? config.videoSeconds : normalizeVideoSecondsForModel(model, config.videoSeconds);
-    const size = profile.kind === "generic" ? config.size : normalizeVideoSizeForModel(model, config.size);
+    const seconds = usesGenericSettings ? config.videoSeconds : normalizeVideoSecondsForModel(model, config.videoSeconds);
+    const size = usesGenericSettings ? config.size : normalizeVideoSizeForModel(model, config.size);
     const miniMaxH3Ratio = isMiniMaxH3ResolutionSize(size) ? normalizeMiniMaxH3AspectRatio(config.videoAspectRatio) : getMiniMaxH3AspectRatioForSize(size);
-    const quality = isVideoV2Full ? "720p" : profile.kind === "generic" ? config.vquality : normalizeVideoQualityForReferences(model, config.vquality, referenceImageCount);
+    const quality = usesGenericSettings ? config.vquality : normalizeVideoQualityForReferences(model, config.vquality, referenceImageCount);
     const count = normalizeVideoBatchCount(config.count);
     const buttonRef = useRef<HTMLSpanElement>(null);
     const panelRef = useRef<HTMLDivElement>(null);
@@ -67,10 +69,8 @@ export function CanvasVideoSettingsPopover({ config, onConfigChange, buttonClass
                     <span className="truncate">
                         {isMiniMaxH3
                             ? `${videoAspectRatioLabel(miniMaxH3Ratio)} · ${videoSecondsLabel(seconds)} · ${count} 条`
-                            : profile.kind === "generic"
+                            : usesGenericSettings
                               ? `${videoResolutionLabel(config.vquality)} · ${videoSizeLabel(config.size)} · ${videoSecondsLabel(config.videoSeconds)} · ${videoModeLabel(config.videoMode)} · ${count} 条`
-                              : isVideoV3
-                              ? `${videoResolutionLabel(quality)} · ${videoSizeLabel(size)} · ${videoSecondsLabel(seconds)} · ${count} 条`
                               : `${videoResolutionLabel(quality)} · ${videoSizeLabel(size)} · ${videoSecondsLabel(seconds)} · ${count} 条`}
                     </span>
                 </Button>

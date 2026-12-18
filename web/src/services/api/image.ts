@@ -8,6 +8,8 @@ import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
 import { imageToDataUrl } from "@/services/image-storage";
 import { imageSizePresets, inferMediaScale } from "@/lib/media-size";
+import { getModelCapability, imageModelMaxCount, imageModelMaxReferences, imageModelRatio, imageModelRatioField, imageModelScale, imageModelScales, imageModelSizeField, resolveImageRequestSize } from "@/lib/model-capability";
+import { initializeModelCapabilities } from "@/services/api/model-capabilities";
 import type { ReferenceImage } from "@/types/image";
 
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
@@ -109,12 +111,6 @@ const QUALITY_ALIASES: Record<string, string> = {
     "2k": "medium",
     "4k": "high",
 };
-const DEFAULT_IMAGE_SHORT_SIDE = 1024;
-const IMAGE_SIZE_STEP = 16;
-const IMAGE_MIN_PIXELS = 655360;
-const IMAGE_MAX_PIXELS = 8294400;
-const IMAGE_MAX_EDGE = 3840;
-const IMAGE_MAX_RATIO = 3;
 const IMAGE_OUTPUT_FORMAT = "png";
 // 与 image-storage 的下载超时保持一致，避免接口挂起时节点一直停在生成中。
 const IMAGE_REQUEST_TIMEOUT_MS = 10 * 60_000;
@@ -133,34 +129,6 @@ function normalizeBackground(background: string | undefined) {
     return background?.trim().toLowerCase() === "transparent" ? "transparent" : undefined;
 }
 
-/** Map "quality + ratio" to an explicit pixel dimension like "3840x2160". */
-function resolveSize(quality: string | undefined, ratio: string): string {
-    const parsedRatio = parseImageRatio(ratio);
-    const scale = quality === "high" ? "4k" : quality === "medium" || quality === "hd" ? "2k" : "1k";
-    const preset = imageSizePresets[scale][ratio];
-    if (preset) return preset;
-    const basePixels = quality ? QUALITY_BASE[quality] : undefined;
-    const isLandscape = parsedRatio.width >= parsedRatio.height;
-    const longRatio = isLandscape ? parsedRatio.width / parsedRatio.height : parsedRatio.height / parsedRatio.width;
-    let longSide: number;
-    let shortSide: number;
-
-    if (basePixels) {
-        const targetPixels = basePixels * basePixels;
-        const longSideRaw = Math.sqrt(targetPixels * longRatio);
-        longSide = Math.floor(longSideRaw / IMAGE_SIZE_STEP) * IMAGE_SIZE_STEP;
-        shortSide = Math.round(longSide / longRatio / IMAGE_SIZE_STEP) * IMAGE_SIZE_STEP;
-    } else {
-        shortSide = DEFAULT_IMAGE_SHORT_SIDE;
-        longSide = Math.round((shortSide * longRatio) / IMAGE_SIZE_STEP) * IMAGE_SIZE_STEP;
-    }
-
-    const width = isLandscape ? longSide : shortSide;
-    const height = isLandscape ? shortSide : longSide;
-    validateImageSize(width, height);
-    return `${width}x${height}`;
-}
-
 function parseRatioValue(value: string) {
     const parts = value.split(":");
     if (parts.length !== 2) throw new Error(apiText("invalidImageSizeFormat"));
@@ -170,66 +138,62 @@ function parseRatioValue(value: string) {
     return { width: w, height: h };
 }
 
-function parseImageRatio(value: string) {
-    const ratio = parseRatioValue(value);
-    if (Math.max(ratio.width, ratio.height) / Math.min(ratio.width, ratio.height) > IMAGE_MAX_RATIO) throw new Error(apiText("imageRatioLimit"));
-    return ratio;
-}
-
 function parseImageDimensions(value: string) {
     const match = value.match(/^(\d+)x(\d+)$/i);
     if (!match) return null;
     return { width: Number(match[1]), height: Number(match[2]) };
 }
 
-function validateImageSize(width: number, height: number) {
-    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) throw new Error(apiText("positiveImageDimensions"));
-    if (width % IMAGE_SIZE_STEP !== 0 || height % IMAGE_SIZE_STEP !== 0) throw new Error(apiText("imageDimensionStep"));
-    if (Math.max(width, height) > IMAGE_MAX_EDGE) throw new Error(apiText("imageEdgeLimit"));
-    if (Math.max(width, height) / Math.min(width, height) > IMAGE_MAX_RATIO) throw new Error(apiText("imageRatioLimit"));
-    const pixels = width * height;
-    if (pixels < IMAGE_MIN_PIXELS || pixels > IMAGE_MAX_PIXELS) throw new Error(apiText("imagePixelLimit"));
-}
-
-function resolveRequestSize(quality: string | undefined, size: string) {
-    const value = size.trim();
-    if (!value || value.toLowerCase() === "auto") return undefined;
-    const dimensions = parseImageDimensions(value);
-    if (dimensions) {
-        validateImageSize(dimensions.width, dimensions.height);
-        return `${dimensions.width}x${dimensions.height}`;
+function setObjectPath(target: Record<string, unknown>, path: string, value: unknown) {
+    const keys = path.split(".").filter(Boolean);
+    if (!keys.length) return;
+    let current = target;
+    for (const key of keys.slice(0, -1)) {
+        const nested = current[key];
+        if (!nested || typeof nested !== "object" || Array.isArray(nested)) current[key] = {};
+        current = current[key] as Record<string, unknown>;
     }
-    if (value.includes(":")) return resolveSize(quality, value);
-    throw new Error(apiText("invalidImageSizeFormat"));
+    current[keys[keys.length - 1]] = value;
 }
 
 function resolveGeminiImageConfig(config: AiConfig) {
+    const model = config.model || config.imageModel;
     const value = config.size.trim();
     const dimensions = parseImageDimensions(value);
     const ratio = dimensions ? `${dimensions.width}:${dimensions.height}` : value;
-    const aspectRatio = value && value.toLowerCase() !== "auto" ? closestGeminiAspectRatio(ratio) : undefined;
-    const imageSize = supportsGeminiImageSize(config.model) ? resolveGeminiImageSize(config.quality, dimensions) : undefined;
-    const image = { ...(aspectRatio ? { aspectRatio } : {}), ...(imageSize ? { imageSize } : {}) };
+    const aspectRatio = value && value.toLowerCase() !== "auto" ? closestGeminiAspectRatio(model, ratio) : undefined;
+    const imageSize = supportsGeminiImageSize(model) ? resolveGeminiImageSize(model, config.quality, value, dimensions) : undefined;
+    const ratioField = imageModelRatioField(model).split(".").at(-1) || "aspectRatio";
+    const sizeField = imageModelSizeField(model).split(".").at(-1) || "imageSize";
+    const image = { ...(aspectRatio ? { [ratioField]: aspectRatio } : {}), ...(imageSize ? { [sizeField]: imageSize } : {}) };
     return Object.keys(image).length ? { imageConfig: image } : {};
 }
 
-function closestGeminiAspectRatio(value: string) {
-    const ratio = parseImageRatio(value);
+function closestGeminiAspectRatio(model: string, value: string) {
+    const ratio = parseRatioValue(value);
     const target = ratio.width / ratio.height;
-    return GEMINI_SUPPORTED_RATIOS.reduce((best, item) => {
+    return imageModelRatios(model).reduce((best, item) => {
         const current = parseRatioValue(item);
         const bestRatio = parseRatioValue(best);
         return Math.abs(current.width / current.height - target) < Math.abs(bestRatio.width / bestRatio.height - target) ? item : best;
-    });
+    }, imageModelRatios(model)[0] || GEMINI_SUPPORTED_RATIOS[0]);
 }
 
-function resolveGeminiImageSize(quality: string, dimensions: { width: number; height: number } | null) {
+function resolveGeminiImageSize(model: string, quality: string, size: string, dimensions: { width: number; height: number } | null) {
     const normalizedQuality = normalizeQuality(quality);
-    if (normalizedQuality) return GEMINI_IMAGE_SIZE_BY_QUALITY[normalizedQuality];
+    const qualitySize = normalizedQuality ? GEMINI_IMAGE_SIZE_BY_QUALITY[normalizedQuality] : "";
+    const supportedScales = imageModelScales(model).filter((item) => item !== "auto").map((item) => item.toUpperCase());
+    if (qualitySize && (!getModelCapability(model)?.supported_resolutions?.length || supportedScales.includes(qualitySize))) return qualitySize;
+    if (size) {
+        const scale = imageModelScale(model, size);
+        const documentedDefault = getModelCapability(model)?.default_resolution?.toLowerCase();
+        const selectedScale = (scale === "auto" ? documentedDefault || imageModelScales(model).find((item) => item !== "auto") : scale)?.toUpperCase();
+        if (selectedScale && supportedScales.includes(selectedScale) && selectedScale !== "AUTO") return selectedScale;
+    }
     if (!dimensions) return undefined;
-    const size = `${dimensions.width}x${dimensions.height}`;
-    const scale = inferMediaScale(size);
-    if (Object.values(imageSizePresets[scale]).includes(size)) return scale.toUpperCase();
+    const dimensionSize = `${dimensions.width}x${dimensions.height}`;
+    const scale = inferMediaScale(dimensionSize);
+    if (Object.values(imageSizePresets[scale]).includes(dimensionSize)) return scale.toUpperCase();
     const edge = Math.max(dimensions.width, dimensions.height);
     if (edge <= 768) return "512";
     if (edge <= 1536) return "1K";
@@ -238,6 +202,7 @@ function resolveGeminiImageSize(quality: string, dimensions: { width: number; he
 }
 
 function supportsGeminiImageSize(model: string) {
+    if (getModelCapability(model)?.supported_resolutions?.length) return true;
     const value = model.toLowerCase();
     return value.includes("gemini-3")
         || value.includes("3.1")
@@ -350,6 +315,12 @@ function withSystemPrompt(config: AiConfig, prompt: string) {
 
 function aiApiUrl(config: AiConfig, path: string) {
     return buildApiUrl(config.baseUrl, path);
+}
+
+function documentedImageEndpoint(model: string, operation: "generation" | "edit", fallback: string) {
+    const capability = getModelCapability(model)?.image_capabilities;
+    const endpoint = (operation === "generation" ? capability?.generation_endpoint : capability?.edit_endpoint)?.trim();
+    return endpoint?.startsWith("/v1/") ? endpoint.slice(3) : fallback;
 }
 
 function aiHeaders(config: AiConfig, contentType?: string) {
@@ -738,13 +709,20 @@ function extractGeminiMarkdownImageUrls(text: string) {
 }
 
 export async function requestGeneration(config: AiConfig, prompt: string, options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
-    const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
-    const script = resolveModelScript(config, config.model || config.imageModel);
+    await initializeModelCapabilities();
+    const model = config.model || config.imageModel;
+    const requestConfig = resolveModelRequestConfig(config, model);
+    const n = Math.max(1, Math.min(15, imageModelMaxCount(model), Math.floor(Math.abs(Number(config.count)) || 1)));
+    const script = resolveModelScript(config, model);
     if (script) {
         const quality = normalizeQuality(config.quality);
-        const requestSize = resolveRequestSize(quality, config.size);
+        const requestSize = resolveImageRequestSize(model, quality, config.size);
         const background = normalizeBackground(config.background);
+        const params: Record<string, unknown> = { quality, count: n, ...(background ? { background } : {}) };
+        if (requestSize) setObjectPath(params, imageModelSizeField(model), requestSize);
+        const ratioField = imageModelRatioField(model);
+        const ratio = imageModelRatio(model, config.size);
+        if (ratioField && ratioField !== imageModelSizeField(model) && ratio !== "auto") setObjectPath(params, ratioField, ratio);
         try {
             const result = await runModelPlugin({
                 capability: "image",
@@ -752,7 +730,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
                 config: requestConfig,
                 prompt: withSystemPrompt(requestConfig, prompt),
                 images: [],
-                params: { size: requestSize, quality, count: n, ...(background ? { background } : {}) },
+                params,
                 signal: options?.signal,
             });
             return normalizePluginImages(result).map((dataUrl) => ({ id: nanoid(), dataUrl }));
@@ -768,22 +746,26 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
         }
     }
     const quality = normalizeQuality(config.quality);
-    const requestSize = resolveRequestSize(quality, config.size);
+    const requestSize = resolveImageRequestSize(model, quality, config.size);
     const background = normalizeBackground(config.background);
     try {
+        const payload: Record<string, unknown> = {
+            model: requestConfig.model,
+            prompt: withSystemPrompt(requestConfig, prompt),
+            n,
+            ...(quality ? { quality } : {}),
+            ...(background ? { background } : {}),
+            // gpt-image models reject response_format; they always return b64.
+            ...(/gpt-image/.test(requestConfig.model) ? {} : { response_format: "b64_json" }),
+            output_format: IMAGE_OUTPUT_FORMAT,
+        };
+        if (requestSize) setObjectPath(payload, imageModelSizeField(model), requestSize);
+        const ratioField = imageModelRatioField(model);
+        const ratio = imageModelRatio(model, config.size);
+        if (ratioField && ratioField !== imageModelSizeField(model) && ratio !== "auto") setObjectPath(payload, ratioField, ratio);
         const response = await axios.post<ImageApiResponse>(
-            aiApiUrl(requestConfig, "/images/generations"),
-            {
-                model: requestConfig.model,
-                prompt: withSystemPrompt(requestConfig, prompt),
-                n,
-                ...(quality ? { quality } : {}),
-                ...(requestSize ? { size: requestSize } : {}),
-                ...(background ? { background } : {}),
-                // gpt-image models reject response_format; they always return b64.
-                ...(/gpt-image/.test(requestConfig.model) ? {} : { response_format: "b64_json" }),
-                output_format: IMAGE_OUTPUT_FORMAT,
-            },
+            aiApiUrl(requestConfig, documentedImageEndpoint(model, "generation", "/images/generations")),
+            payload,
             {
                 headers: aiHeaders(requestConfig, "application/json"),
                 signal: options?.signal,
@@ -798,14 +780,23 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
 }
 
 export async function requestEdit(config: AiConfig, prompt: string, references: ReferenceImage[], options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
-    const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
+    await initializeModelCapabilities();
+    const model = config.model || config.imageModel;
+    const maximumReferences = imageModelMaxReferences(model);
+    if (maximumReferences !== null && references.length > maximumReferences) throw new Error(maximumReferences ? `当前图片模型最多支持 ${maximumReferences} 张参考图` : "当前图片模型不支持参考图");
+    const requestConfig = resolveModelRequestConfig(config, model);
+    const n = Math.max(1, Math.min(15, imageModelMaxCount(model), Math.floor(Math.abs(Number(config.count)) || 1)));
     const requestPrompt = buildImageReferencePromptText(prompt, references);
-    const script = resolveModelScript(config, config.model || config.imageModel);
+    const script = resolveModelScript(config, model);
     if (script) {
         const quality = normalizeQuality(config.quality);
-        const requestSize = resolveRequestSize(quality, config.size);
+        const requestSize = resolveImageRequestSize(model, quality, config.size);
         const background = normalizeBackground(config.background);
+        const params: Record<string, unknown> = { quality, count: n, ...(background ? { background } : {}) };
+        if (requestSize) setObjectPath(params, imageModelSizeField(model), requestSize);
+        const ratioField = imageModelRatioField(model);
+        const ratio = imageModelRatio(model, config.size);
+        if (ratioField && ratioField !== imageModelSizeField(model) && ratio !== "auto") setObjectPath(params, ratioField, ratio);
         const refs = await Promise.all(references.map((image) => imageToDataUrl(image)));
         try {
             const result = await runModelPlugin({
@@ -814,7 +805,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
                 config: requestConfig,
                 prompt: withSystemPrompt(requestConfig, requestPrompt),
                 images: refs,
-                params: { size: requestSize, quality, count: n, ...(background ? { background } : {}) },
+                params,
                 signal: options?.signal,
             });
             return normalizePluginImages(result).map((dataUrl) => ({ id: nanoid(), dataUrl }));
@@ -831,7 +822,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     }
 
     const quality = normalizeQuality(config.quality);
-    const requestSize = resolveRequestSize(quality, config.size);
+    const requestSize = resolveImageRequestSize(model, quality, config.size);
     const background = normalizeBackground(config.background);
     const formData = new FormData();
     formData.set("model", requestConfig.model);
@@ -846,8 +837,11 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         formData.set("quality", quality);
     }
     if (requestSize) {
-        formData.set("size", requestSize);
+        formData.set(imageModelSizeField(model), requestSize);
     }
+    const ratioField = imageModelRatioField(model);
+    const ratio = imageModelRatio(model, config.size);
+    if (ratioField && ratioField !== imageModelSizeField(model) && ratio !== "auto") formData.set(ratioField, ratio);
     if (background) {
         formData.set("background", background);
     }
@@ -856,7 +850,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     files.forEach((file) => formData.append(imageField, file));
 
     try {
-        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal, timeout: IMAGE_REQUEST_TIMEOUT_MS });
+        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, documentedImageEndpoint(model, "edit", "/images/edits")), formData, { headers: aiHeaders(requestConfig), signal: options?.signal, timeout: IMAGE_REQUEST_TIMEOUT_MS });
         const images = await parseImagePayload(response.data);
         return images;
     } catch (error) {
